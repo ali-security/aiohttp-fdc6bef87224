@@ -107,6 +107,110 @@ async def test_resume_msg_queue_reading_without_transport() -> None:
     assert handler._msg_queue_paused is False
 
 
+async def test_resume_msg_queue_reading_stays_paused_for_full_tail() -> None:
+    """Resume is refused while an in-flight upgrade holds read_bufsize of tail.
+
+    The tail is drained by set_parser()/finish_response(), so resuming before
+    then would let the buffer grow past its ceiling one read at a time.
+    """
+    handler = RequestHandler(
+        web.Server(serve), loop=asyncio.get_running_loop(), read_bufsize=1024
+    )
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    handler.transport = transport
+    handler._upgrade = True
+    handler._msg_queue_paused = True
+    handler._message_tail = b"x" * 1024
+
+    handler._resume_msg_queue_reading()
+
+    assert handler._msg_queue_paused is True
+    transport.resume_reading.assert_not_called()
+
+
+async def test_resume_msg_queue_reading_with_room_left_in_tail() -> None:
+    """A tail under read_bufsize does not hold the transport paused."""
+    handler = RequestHandler(
+        web.Server(serve), loop=asyncio.get_running_loop(), read_bufsize=1024
+    )
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    handler.transport = transport
+    handler._upgrade = True
+    handler._msg_queue_paused = True
+    handler._message_tail = b"x" * 1023
+
+    handler._resume_msg_queue_reading()
+
+    assert handler._msg_queue_paused is False
+    transport.resume_reading.assert_called_once_with()
+
+
+async def test_resume_msg_queue_reading_with_zero_read_bufsize() -> None:
+    """An empty tail resumes even when read_bufsize leaves it no room.
+
+    Guards the degenerate ``read_bufsize=0`` case: comparing sizes alone would
+    match an empty tail and wedge the connection paused for good.
+    """
+    handler = RequestHandler(
+        web.Server(serve), loop=asyncio.get_running_loop(), read_bufsize=0
+    )
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    handler.transport = transport
+    handler._upgrade = True
+    handler._msg_queue_paused = True
+
+    handler._resume_msg_queue_reading()
+
+    assert handler._msg_queue_paused is False
+    transport.resume_reading.assert_called_once_with()
+
+
+async def test_set_parser_resumes_reading_paused_for_tail() -> None:
+    """Handing a full tail to the upgraded protocol resumes reading."""
+    handler = RequestHandler(
+        web.Server(serve), loop=asyncio.get_running_loop(), read_bufsize=1024
+    )
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    handler.transport = transport
+    handler._upgrade = True
+    handler._msg_queue_paused = True
+    handler._message_tail = b"x" * 1024
+    parser = mock.Mock()
+
+    handler.set_parser(parser)
+
+    parser.feed_data.assert_called_once_with(b"x" * 1024)
+    assert handler._message_tail == b""
+    assert handler._msg_queue_paused is False
+    transport.resume_reading.assert_called_once_with()
+
+
+async def test_upgrade_tail_pauses_reading_at_read_bufsize() -> None:
+    """Bytes buffered behind an in-flight upgrade pause reading at read_bufsize."""
+    handler = RequestHandler(
+        web.Server(serve), loop=asyncio.get_running_loop(), read_bufsize=1024
+    )
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    handler.transport = transport
+    handler._upgrade = True
+
+    handler.data_received(b"x" * 1023)
+
+    assert handler._msg_queue_paused is False
+    transport.pause_reading.assert_not_called()
+
+    handler.data_received(b"x")
+
+    assert len(handler._message_tail) == 1024
+    assert handler._msg_queue_paused is True
+    transport.pause_reading.assert_called_once_with()
+
+    # A stream-level resume (e.g. after a write drained) must not lift it.
+    handler._reading_paused = True
+    handler.resume_reading()
+    transport.resume_reading.assert_not_called()
+
+
 async def test_resume_reading_stays_paused_for_msg_queue() -> None:
     """Base resume_reading must not un-pause the transport while queue-paused."""
     handler = _make_handler()
