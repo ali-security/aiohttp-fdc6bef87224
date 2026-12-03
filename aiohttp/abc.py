@@ -10,6 +10,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    FrozenSet,
     Generator,
     Iterable,
     List,
@@ -181,6 +182,11 @@ class AbstractCookieJar(Sized, IterableBase):
     @abstractmethod
     def quote_cookie(self) -> bool:
         """Return True if cookies should be quoted."""
+
+    @property
+    def treat_as_secure_origin(self) -> FrozenSet[URL]:
+        """Return origins considered secure even over cleartext connections."""
+        return frozenset()
 
     @abstractmethod
     def clear(self, predicate: Optional[ClearCookiePredicate] = None) -> None:

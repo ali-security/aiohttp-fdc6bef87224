@@ -674,7 +674,10 @@ class ClientSession:
 
                     if cookies is not None:
                         tmp_cookie_jar = CookieJar(
-                            quote_cookie=self._cookie_jar.quote_cookie
+                            quote_cookie=self._cookie_jar.quote_cookie,
+                            treat_as_secure_origin=frozenset(
+                                self._cookie_jar.treat_as_secure_origin
+                            ),
                         )
                         tmp_cookie_jar.update_cookies(cookies)
                         req_cookies = tmp_cookie_jar.filter_cookies(url)
