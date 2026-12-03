@@ -2196,3 +2196,25 @@ async def test_explicit_domain_replacement_clears_host_only_marker() -> None:
 
     assert jar._host_only_cookies == set()
     assert jar.filter_cookies(subdomain)["sid"].value == "domainwide"
+
+
+async def test_update_cookies_max_age_beyond_float_range_is_clamped() -> None:
+    """A hostile Max-Age larger than float max must clamp, not raise OverflowError."""
+    url = URL("https://example.com/")
+    jar = CookieJar()
+
+    jar.update_cookies_from_headers([f"sid=x; Max-Age={'9' * 309}"], url)
+
+    assert "sid" in jar.filter_cookies(url)
+    assert jar._expirations[("example.com", "", "sid")] == CookieJar.MAX_TIME
+
+
+async def test_update_cookies_negative_max_age_beyond_float_range_expires() -> None:
+    """A negative Max-Age below float min must expire the cookie, not raise."""
+    url = URL("https://example.com/")
+    jar = CookieJar()
+
+    jar.update_cookies_from_headers([f"sid=x; Max-Age=-{'9' * 309}"], url)
+
+    assert "sid" not in jar.filter_cookies(url)
+    assert len(jar) == 0
