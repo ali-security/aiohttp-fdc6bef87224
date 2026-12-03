@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import heapq
 import itertools
+import json
 import logging
 import pathlib
 import pickle
@@ -1736,3 +1737,370 @@ def test_saved_file_readable_by_single_pickle_load(
         loaded = pickle.load(f)
     morsels = [m for cookie in loaded.values() for m in cookie.values()]
     assert any(m.key == "sid" for m in morsels)
+
+
+# === Security tests for the restricted cookie unpickler (CVE-2026-34993) ===
+
+
+def test_load_rejects_malicious_pickle(tmp_path: pathlib.Path, loop) -> None:
+    """CookieJar.load() must block arbitrary code execution via pickle.
+
+    A crafted pickle payload using os.system (a non-cookie class) must be
+    rejected by the restricted unpickler.
+    """
+    import os
+
+    file_path = tmp_path / "malicious.pkl"
+
+    class RCEPayload:
+        def __reduce__(self) -> "tuple[object, ...]":
+            return (os.system, ("echo PWNED",))
+
+    with open(file_path, "wb") as f:
+        pickle.dump(RCEPayload(), f, pickle.HIGHEST_PROTOCOL)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+
+def test_load_rejects_eval_payload(tmp_path: pathlib.Path, loop) -> None:
+    """CookieJar.load() must block eval-based pickle payloads."""
+    file_path = tmp_path / "eval_payload.pkl"
+
+    class EvalPayload:
+        def __reduce__(self) -> "tuple[object, ...]":
+            return (eval, ("__import__('os').system('echo PWNED')",))
+
+    with open(file_path, "wb") as f:
+        pickle.dump(EvalPayload(), f, pickle.HIGHEST_PROTOCOL)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+
+def test_load_rejects_subprocess_payload(tmp_path: pathlib.Path, loop) -> None:
+    """CookieJar.load() must block subprocess-based pickle payloads."""
+    import subprocess
+
+    file_path = tmp_path / "subprocess_payload.pkl"
+
+    class SubprocessPayload:
+        def __reduce__(self) -> "tuple[object, ...]":
+            return (subprocess.call, (["echo", "PWNED"],))
+
+    with open(file_path, "wb") as f:
+        pickle.dump(SubprocessPayload(), f, pickle.HIGHEST_PROTOCOL)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+
+def test_load_does_not_execute_payload_side_effect(
+    tmp_path: pathlib.Path, loop
+) -> None:
+    """The payload's side effect must never run while loading.
+
+    The payload is a raw pickle stream (``GLOBAL os mkdir`` then ``REDUCE``):
+    plain ``pickle.load()`` would call ``os.mkdir()`` and create ``marker``.
+    The load must be refused before the callable is ever invoked.
+    """
+    file_path = tmp_path / "side_effect.pkl"
+    marker = tmp_path / "pwned"
+
+    payload = b"cos\nmkdir\n(S" + repr(str(marker)).encode("ascii") + b"\ntR."
+    file_path.write_bytes(payload)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+    assert not marker.exists()
+
+
+def test_load_rejects_protocol_0_global_payload(tmp_path: pathlib.Path, loop) -> None:
+    """The legacy protocol-0 GLOBAL opcode must be restricted as well."""
+    import os
+
+    file_path = tmp_path / "legacy_protocol.pkl"
+
+    class LegacyRCEPayload:
+        def __reduce__(self) -> "tuple[object, ...]":
+            return (os.system, ("echo PWNED",))
+
+    with open(file_path, "wb") as f:
+        pickle.dump(LegacyRCEPayload(), f, 0)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+
+def test_load_rejects_protocol_0_inst_payload(tmp_path: pathlib.Path, loop) -> None:
+    """The protocol-0 INST opcode resolves its class through find_class too.
+
+    ``(S'<marker>'\\nios\\nmkdir\\n.`` makes plain ``pickle.load()`` call
+    ``os.mkdir(marker)``; the restricted unpickler must refuse it first.
+    """
+    file_path = tmp_path / "inst_payload.pkl"
+    marker = tmp_path / "pwned_inst"
+
+    payload = b"(S" + repr(str(marker)).encode("ascii") + b"\nios\nmkdir\n."
+    file_path.write_bytes(payload)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+    assert not marker.exists()
+
+
+def test_load_rejects_malicious_second_object(tmp_path: pathlib.Path, loop) -> None:
+    """The restricted unpickler must guard the metadata object too.
+
+    save() writes a second pickle object (host-only scope and expirations);
+    load() reads it back, so a payload hidden there behind a valid cookie
+    mapping must be refused just like one in the first object.
+    """
+    file_path = tmp_path / "evil_meta.pkl"
+    marker = tmp_path / "pwned_meta"
+
+    jar_save = CookieJar(loop=loop)
+    jar_save.update_cookies({"sid": "x"}, response_url=URL("https://example.com/"))
+    payload = b"cos\nmkdir\n(S" + repr(str(marker)).encode("ascii") + b"\ntR."
+    with open(file_path, "wb") as f:
+        # Benign cookie mapping first, malicious metadata object second.
+        pickle.dump(jar_save._cookies, f, pickle.HIGHEST_PROTOCOL)
+        f.write(payload)
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+    assert not marker.exists()
+
+
+def test_load_rejects_malicious_second_object_reduce(
+    tmp_path: pathlib.Path, loop
+) -> None:
+    """A __reduce__-based payload in the metadata object is refused."""
+    import os
+
+    file_path = tmp_path / "evil_meta_reduce.pkl"
+
+    class RCEPayload:
+        def __reduce__(self) -> "tuple[object, ...]":
+            return (os.system, ("echo PWNED",))
+
+    with open(file_path, "wb") as f:
+        pickle.dump({}, f, pickle.HIGHEST_PROTOCOL)  # benign first object
+        pickle.dump(RCEPayload(), f, pickle.HIGHEST_PROTOCOL)  # malicious metadata
+
+    jar = CookieJar(loop=loop)
+    with pytest.raises(pickle.UnpicklingError, match="Forbidden class"):
+        jar.load(file_path)
+
+
+def test_load_falls_back_to_pickle(
+    tmp_path: pathlib.Path, loop, cookies_to_receive
+) -> None:
+    """A legacy pickle cookie file still loads through the restricted unpickler.
+
+    Cookie files saved by older aiohttp are a single pickle object; load()
+    detects that the file is not JSON and reads it with the restricted
+    unpickler, which must accept every type a real cookie mapping uses.
+    """
+    file_path = tmp_path / "legit.pkl"
+
+    # Write a legacy pickle file directly (as old aiohttp save() would).
+    jar_save = CookieJar(loop=loop)
+    jar_save.update_cookies(cookies_to_receive)
+    with file_path.open(mode="wb") as f:
+        pickle.dump(jar_save._cookies, f, pickle.HIGHEST_PROTOCOL)
+
+    jar_load = CookieJar(loop=loop)
+    jar_load.load(file_path=file_path)
+
+    jar_test = SimpleCookie()
+    for cookie in jar_load:
+        jar_test[cookie.key] = cookie
+
+    assert jar_test == cookies_to_receive
+
+
+# === JSON read compatibility with patched aiohttp >= 3.14 (CVE-2026-34993) ===
+#
+# save() keeps writing pickle (unpatched aiohttp still reads it), but load()
+# also accepts the JSON format written by upstream aiohttp >= 3.14, so a sealed
+# jar can consume a cookie file produced by a patched peer. Parsing JSON cannot
+# execute code, so this read path is not a deserialization vector.
+
+
+def test_load_reads_upstream_json_format(tmp_path: pathlib.Path, loop) -> None:
+    """load() accepts the JSON layout written by upstream aiohttp >= 3.14."""
+    file_path = tmp_path / "upstream.json"
+    file_path.write_text(
+        json.dumps(
+            {
+                "example.com|": {
+                    "sid": {
+                        "key": "sid",
+                        "value": "abc",
+                        "coded_value": "abc",
+                        "domain": "example.com",
+                        "path": "/",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path)
+    assert "sid" in jar.filter_cookies(URL("https://example.com/"))
+    assert "sid" in jar.filter_cookies(URL("https://sub.example.com/"))
+
+
+def test_load_json_format_cannot_execute_code(tmp_path: pathlib.Path, loop) -> None:
+    """A JSON file is parsed as data; embedded class names do not resolve."""
+    file_path = tmp_path / "json_payload.json"
+    # Even if an attacker names os.system inside JSON, it stays an inert string.
+    file_path.write_text(
+        json.dumps(
+            {
+                "example.com|/": {
+                    "x": {"key": "os", "value": "system", "coded_value": "system"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path)  # must not raise and must not execute anything
+    assert "x" in jar.filter_cookies(URL("https://example.com/"))
+
+
+def test_json_format_is_safe(tmp_path: pathlib.Path, loop) -> None:
+    """A code-looking JSON cookie value is loaded verbatim, never evaluated."""
+    file_path = tmp_path / "safe.json"
+    evil = "__import__('os').system('echo PWNED')"
+    file_path.write_text(
+        json.dumps(
+            {
+                "evil.com|": {
+                    "session": {
+                        "key": "session",
+                        "value": evil,
+                        "coded_value": evil,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path=file_path)
+
+    cookies = list(jar)
+    assert len(cookies) == 1
+    assert cookies[0].value == evil
+
+
+def test_load_json_preserves_host_only_scope_from_patched_peer(
+    tmp_path: pathlib.Path,
+    loop,
+) -> None:
+    """A host_only field in an upstream >= 3.14.1 JSON file keeps host-only scope."""
+    file_path = tmp_path / "peer.json"
+    file_path.write_text(
+        json.dumps(
+            {
+                "auth.example.com|": {
+                    "sid": {
+                        "key": "sid",
+                        "value": "hostonly",
+                        "coded_value": "hostonly",
+                        "domain": "auth.example.com",
+                        "path": "/",
+                        "host_only": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path)
+
+    assert jar._host_only_cookies == {("auth.example.com", "sid")}
+    assert "sid" not in jar.filter_cookies(URL("https://sub.auth.example.com/"))
+    assert "sid" in jar.filter_cookies(URL("https://auth.example.com/"))
+
+
+def test_load_json_restores_expires_timestamp_from_patched_peer(
+    tmp_path: pathlib.Path,
+    loop,
+) -> None:
+    """An expires_timestamp in a patched-peer JSON file restores the deadline."""
+    file_path = tmp_path / "peer_exp.json"
+    future = 4102444800.0  # 2100-01-01
+    file_path.write_text(
+        json.dumps(
+            {
+                "example.com|": {
+                    "sid": {
+                        "key": "sid",
+                        "value": "x",
+                        "coded_value": "x",
+                        "domain": "example.com",
+                        "path": "/",
+                        "expires_timestamp": future,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path)
+
+    assert jar._expirations[("example.com", "", "sid")] == future
+    assert "sid" in jar.filter_cookies(URL("https://example.com/"))
+
+
+def test_load_json_drops_expired_cookie_from_patched_peer(
+    tmp_path: pathlib.Path,
+    loop,
+) -> None:
+    """A past expires_timestamp in a patched-peer JSON file drops the cookie."""
+    file_path = tmp_path / "peer_expired.json"
+    file_path.write_text(
+        json.dumps(
+            {
+                "example.com|": {
+                    "sid": {
+                        "key": "sid",
+                        "value": "x",
+                        "coded_value": "x",
+                        "domain": "example.com",
+                        "path": "/",
+                        "expires_timestamp": 1.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jar = CookieJar(loop=loop)
+    jar.load(file_path)
+
+    assert len(jar) == 0
+    assert "sid" not in jar.filter_cookies(URL("https://example.com/"))
