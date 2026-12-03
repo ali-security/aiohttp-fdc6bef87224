@@ -7,7 +7,7 @@ import pathlib
 import socket
 import sys
 from contextlib import suppress
-from typing import Any, Dict, Generator, NoReturn, Optional, Tuple
+from typing import Any, Dict, Generator, List, NoReturn, Optional, Tuple
 from unittest import mock
 
 import pytest
@@ -2816,6 +2816,132 @@ async def test_http1_pipelined_queue_resumes_after_drain(
             await writer.wait_closed()
 
     assert len(handled) == pipelined_requests + 1
+
+
+async def test_http1_pipelined_behind_declined_upgrade_served_once(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    """Requests pipelined behind a declined upgrade are each served once.
+
+    The bytes following an upgrade request are buffered whole, then re-fed once
+    the handler answers it normally. More of them than the queue holds must
+    still be served, and none of them twice.
+    """
+    pipelined_requests = MAX_MSG_QUEUE_SIZE + 8
+    handled: List[str] = []
+    all_handled = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        handled.append(request.path)
+        if len(handled) == pipelined_requests + 1:
+            all_handled.set()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    server = await aiohttp_server(app)
+
+    def raw_get(path: str) -> bytes:
+        return (
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+
+    # An upgrade the handler answers normally, then the pipeline, in one write.
+    upgrade = (
+        b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\n"
+        b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    )
+
+    reader, writer = await asyncio.open_connection(server.host, server.port)
+    try:
+        writer.write(
+            upgrade + b"".join(raw_get(f"/r{i}") for i in range(pipelined_requests))
+        )
+        await writer.drain()
+        await asyncio.wait_for(all_handled.wait(), 10)
+    finally:
+        writer.close()
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await writer.wait_closed()
+
+    assert len(handled) == pipelined_requests + 1
+    assert len(set(handled)) == len(handled)
+
+
+async def test_http1_declined_upgrade_does_not_replay_served_requests(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    """A later declined upgrade must not replay requests already served.
+
+    Re-feeding the bytes behind a declined upgrade can fill the queue, so the
+    parser keeps the remainder for itself. Nothing of it may be left behind as
+    the connection's upgrade tail, or the next declined upgrade replays (and
+    serves again) requests that were already answered.
+    """
+    pipelined_requests = MAX_MSG_QUEUE_SIZE + 8
+    handled: List[str] = []
+    first_batch_handled = asyncio.Event()
+    second_upgrade_handled = asyncio.Event()
+    final_handled = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        handled.append(request.path)
+        if len(handled) == pipelined_requests + 1:
+            first_batch_handled.set()
+        if request.path == "/upgrade2":
+            second_upgrade_handled.set()
+        if request.path == "/final":
+            final_handled.set()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    server = await aiohttp_server(app)
+
+    def raw_get(path: str) -> bytes:
+        return (
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+
+    def raw_upgrade(path: str) -> bytes:
+        return (
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        ).encode("ascii")
+
+    reader, writer = await asyncio.open_connection(server.host, server.port)
+    try:
+        # A declined upgrade with more pipelined requests behind it than the
+        # queue holds.
+        writer.write(
+            raw_upgrade("/upgrade1")
+            + b"".join(raw_get(f"/r{i}") for i in range(pipelined_requests))
+        )
+        await writer.drain()
+        await asyncio.wait_for(first_batch_handled.wait(), 10)
+
+        # A second declined upgrade with nothing behind it.
+        writer.write(raw_upgrade("/upgrade2"))
+        await writer.drain()
+        await asyncio.wait_for(second_upgrade_handled.wait(), 10)
+
+        # Requests are served in order, so once this one is handled anything
+        # replayed by the second upgrade has been handled too.
+        writer.write(raw_get("/final"))
+        await writer.drain()
+        await asyncio.wait_for(final_handled.wait(), 10)
+    finally:
+        writer.close()
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await writer.wait_closed()
+
+    assert handled == (
+        ["/upgrade1"]
+        + [f"/r{i}" for i in range(pipelined_requests)]
+        + ["/upgrade2", "/final"]
+    )
 
 
 async def test_declined_websocket_upgrade_reads_body(

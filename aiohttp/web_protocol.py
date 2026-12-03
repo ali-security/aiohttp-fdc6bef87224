@@ -769,12 +769,39 @@ class RequestHandler(BaseProtocol):
         prematurely.
         """
         request._finish()
-        if self._request_parser is not None:
+
+        # Handle feeding the message tail following an upgrade request that
+        # was declined.
+        # The upgrade request is the last request before the parser paused,
+        # so wait for self._messages to be empty.
+        # payload_parser is not None if the upgrade was accepted.
+        if (
+            self._upgrade
+            and not self._messages
+            and self._payload_parser is None
+            and self._request_parser is not None
+        ):
             self._request_parser.set_upgraded(False)
             self._upgrade = False
             if self._message_tail:
-                self._request_parser.feed_data(self._message_tail)
-                self._message_tail = b""
+                messages, upgraded, tail = self._request_parser.feed_data(
+                    self._message_tail
+                )
+                # A further upgrade request in the tail buffers its own remainder.
+                self._upgrade = upgraded
+                self._message_tail = tail
+                for msg, payload in messages:
+                    self._request_count += 1
+                    self._messages.append((msg, payload))
+                # Pause the transport, like in data_received().
+                if (
+                    not self._msg_queue_paused
+                    and len(self._messages) >= self._max_msg_queue_size
+                ):
+                    self._pause_msg_queue_reading()
+                # This shouldn't be possible. If a future refactor results in this
+                # failing, then the code may need to be updated to set the waiter.
+                assert self._waiter is None
         try:
             prepare_meth = resp.prepare
         except AttributeError:
