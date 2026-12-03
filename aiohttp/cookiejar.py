@@ -142,7 +142,8 @@ class CookieJar(AbstractCookieJar):
         self._morsel_cache: DefaultDict[Tuple[str, str], Dict[str, Morsel[str]]] = (
             defaultdict(dict)
         )
-        self._host_only_cookies: Set[Tuple[str, str]] = set()
+        # Cookie identity is (domain, path, name).
+        self._host_only_cookies: Set[Tuple[str, str, str]] = set()
         self._unsafe = unsafe
         self._quote_cookie = quote_cookie
         if treat_as_secure_origin is None:
@@ -237,13 +238,33 @@ class CookieJar(AbstractCookieJar):
             except EOFError:
                 # Legacy single-object file; nothing more to restore.
                 return
-        self._host_only_cookies = metadata["host_only"]
+        self._host_only_cookies = self._upgrade_host_only(metadata["host_only"])
         self._expirations = metadata["expirations"]
         # _expire_heap is a derived index; rebuild it from _expirations.
         self._expire_heap = [(when, key) for key, when in self._expirations.items()]
         heapq.heapify(self._expire_heap)
         # Drop cookies whose restored deadline is already in the past.
         self._do_expiration()
+
+    def _upgrade_host_only(
+        self, host_only: Set[Tuple[str, ...]]
+    ) -> Set[Tuple[str, str, str]]:
+        """Key restored host-only markers by (domain, path, name).
+
+        Files saved before CVE-2026-111749 was fixed record host-only state
+        as (domain, name); expand each such marker to every stored path of
+        that cookie so it keeps its host-only scope after reload.
+        """
+        upgraded: Set[Tuple[str, str, str]] = set()
+        for entry in host_only:
+            if len(entry) == 3:
+                upgraded.add(entry)  # type: ignore[arg-type]
+                continue
+            domain, name = entry
+            for (c_domain, c_path), cookies in self._cookies.items():
+                if c_domain == domain and name in cookies:
+                    upgraded.add((domain, c_path, name))
+        return upgraded
 
     def _load_json_data(
         self, data: Dict[str, Dict[str, Dict[str, Union[str, bool, float]]]]
@@ -377,7 +398,7 @@ class CookieJar(AbstractCookieJar):
 
     def _delete_cookies(self, to_del: List[Tuple[str, str, str]]) -> None:
         for domain, path, name in to_del:
-            self._host_only_cookies.discard((domain, name))
+            self._host_only_cookies.discard((domain, path, name))
             self._cookies[(domain, path)].pop(name, None)
             self._morsel_cache[(domain, path)].pop(name, None)
             self._expirations.pop((domain, path, name), None)
@@ -414,18 +435,12 @@ class CookieJar(AbstractCookieJar):
                 domain = ""
                 del cookie["domain"]
 
-            if not domain and hostname is not None:
-                # Set the cookie's domain to the response hostname
-                # and set its host-only-flag
-                self._host_only_cookies.add((hostname, name))
-                domain = cookie["domain"] = hostname
-
             if domain and domain[0] == ".":
                 # Remove leading dot
                 domain = domain[1:]
                 cookie["domain"] = domain
 
-            if hostname and not self._is_domain_match(domain, hostname):
+            if domain and hostname and not self._is_domain_match(domain, hostname):
                 # Setting cookies for different domains is not allowed
                 continue
 
@@ -440,6 +455,16 @@ class CookieJar(AbstractCookieJar):
                     path = "/" + path[1 : path.rfind("/")]
                 cookie["path"] = path
             path = path.rstrip("/")
+
+            if not domain and hostname is not None:
+                # Set the cookie's domain to the response hostname
+                # and set its host-only-flag
+                self._host_only_cookies.add((hostname, path, name))
+                domain = cookie["domain"] = hostname
+            else:
+                # A cookie with an explicit Domain attribute replaces any
+                # host-only cookie with the same (domain, path, name) identity.
+                self._host_only_cookies.discard((domain, path, name))
 
             if max_age := cookie["max-age"]:
                 try:
@@ -530,7 +555,7 @@ class CookieJar(AbstractCookieJar):
             for name, cookie in self._cookies[p].items():
                 domain = cookie["domain"]
 
-                if (domain, name) in self._host_only_cookies and domain != hostname:
+                if domain != hostname and p + (name,) in self._host_only_cookies:
                     continue
 
                 # Skip edge case when the cookie has a trailing slash but request doesn't.
