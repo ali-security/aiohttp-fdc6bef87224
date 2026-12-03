@@ -123,14 +123,59 @@ class CookieJar(AbstractCookieJar):
         return self._quote_cookie
 
     def save(self, file_path: PathLike) -> None:
+        """Save cookies to a file in pickle format.
+
+        The cookie mapping is written as the first pickle object, exactly
+        as unpatched aiohttp does, so an old ``load()`` that issues a single
+        ``pickle.load`` still reads it and any trailing bytes are ignored.
+
+        The plain pickle format persisted only ``self._cookies``, dropping
+        the host-only scope and the absolute expiration deadlines on reload
+        (CVE-2026-54279): a host-only cookie came back as a domain cookie
+        and leaked to subdomains. A second pickle object records that state
+        so ``load()`` can restore it; the on-disk format stays pickle, so
+        files remain interchangeable with unpatched aiohttp.
+        """
         file_path = pathlib.Path(file_path)
         with file_path.open(mode="wb") as f:
             pickle.dump(self._cookies, f, pickle.HIGHEST_PROTOCOL)
+            pickle.dump(
+                {
+                    "host_only": self._host_only_cookies,
+                    "expirations": self._expirations,
+                },
+                f,
+                pickle.HIGHEST_PROTOCOL,
+            )
 
     def load(self, file_path: PathLike) -> None:
         file_path = pathlib.Path(file_path)
+        self._load_pickle_data(file_path)
+
+    def _load_pickle_data(self, file_path: pathlib.Path) -> None:
+        """Load cookies from the pickle format written by ``save()``.
+
+        A file written by this version carries a second pickle object with
+        the host-only scope and the absolute expirations (CVE-2026-54279);
+        both are restored so host-only cookies do not reload as domain
+        cookies and leak to subdomains, and expired cookies are dropped.
+        Files written by older versions have no second object, so their
+        scope and expiry behave exactly as before.
+        """
         with file_path.open(mode="rb") as f:
             self._cookies = pickle.load(f)
+            try:
+                metadata = pickle.load(f)
+            except EOFError:
+                # Legacy single-object file; nothing more to restore.
+                return
+        self._host_only_cookies = metadata["host_only"]
+        self._expirations = metadata["expirations"]
+        # _expire_heap is a derived index; rebuild it from _expirations.
+        self._expire_heap = [(when, key) for key, when in self._expirations.items()]
+        heapq.heapify(self._expire_heap)
+        # Drop cookies whose restored deadline is already in the past.
+        self._do_expiration()
 
     def clear(self, predicate: Optional[ClearCookiePredicate] = None) -> None:
         if predicate is None:
