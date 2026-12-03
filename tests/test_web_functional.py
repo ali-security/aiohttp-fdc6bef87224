@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import io
 import json
+import os
 import pathlib
 import socket
 import sys
@@ -27,6 +29,7 @@ from aiohttp.hdrs import CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING
 from aiohttp.pytest_plugin import AiohttpClient, AiohttpServer
 from aiohttp.typedefs import Handler
 from aiohttp.web_protocol import MAX_MSG_QUEUE_SIZE, RequestHandler
+from aiohttp.web_request import _FILE_SPOOL_MAX_SIZE
 
 try:
     import brotlicffi as brotli
@@ -1774,17 +1777,30 @@ async def test_app_max_client_size_multipart_cumulative(
 
 
 async def test_app_max_client_size_multipart_field_streamed(
-    aiohttp_client: AiohttpClient,
+    aiohttp_client: AiohttpClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An oversized non-file multipart field is rejected while it is read.
 
     The body of an ordinary (non-file) field must not be buffered in full
     before ``client_max_size`` is enforced, otherwise a single field can make
     the server allocate an unbounded amount of memory.  The 413 has to be
-    raised as soon as the running total crosses the limit, so the reported
-    body size stays within one read chunk of the limit instead of covering
-    the whole field.
+    raised as soon as the running total crosses the limit, so the field data
+    read by the server stays within one read chunk of the limit instead of
+    covering the whole field.
     """
+    field_bytes_read = 0
+    read_chunk = multipart.BodyPartReader.read_chunk
+
+    async def counting_read_chunk(
+        self: multipart.BodyPartReader,
+        size: int = multipart.BodyPartReader.chunk_size,
+    ) -> bytes:
+        nonlocal field_bytes_read
+        chunk = await read_chunk(self, size)
+        field_bytes_read += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(multipart.BodyPartReader, "read_chunk", counting_read_chunk)
 
     async def handler(request: web.Request) -> web.Response:
         await request.post()
@@ -1809,8 +1825,8 @@ async def test_app_max_client_size_multipart_field_streamed(
     assert body_size > max_size
     # The check runs per chunk, so at most one chunk is read past the limit
     # and the whole field is never accumulated in memory.
-    assert body_size <= max_size + multipart.BodyPartReader.chunk_size
-    assert body_size < field_size
+    assert field_bytes_read <= max_size + multipart.BodyPartReader.chunk_size
+    assert field_bytes_read < field_size
 
     await resp.release()
 
@@ -1858,10 +1874,11 @@ async def test_post_max_client_size(aiohttp_client) -> None:
 
         assert 413 == resp.status
         resp_text = await resp.text()
-        assert (
-            "Maximum request body size 10 exceeded, "
-            "actual body size 1024" in resp_text
-        )
+        assert "Maximum request body size 10 exceeded" in resp_text
+        # The whole multipart body counts towards the limit, so the reported
+        # size is the received body, not just the decoded field values.
+        body_size = int(resp_text.split()[-1])
+        assert body_size > 10
         data["file"].close()
 
         await resp.release()
@@ -1885,8 +1902,181 @@ async def test_post_max_client_size_for_file(aiohttp_client) -> None:
     await resp.release()
 
 
-async def test_response_with_bodypart(aiohttp_client) -> None:
-    async def handler(request):
+def _multipart_file_parts(count: int, body: bytes = b"") -> bytes:
+    """Raw multipart/form-data body of ``count`` file parts, boundary ``b``."""
+    return (
+        b"".join(
+            b'--b\r\nContent-Disposition: form-data; name="f%d"; '
+            b'filename="x"\r\n\r\n' % index + body + b"\r\n"
+            for index in range(count)
+        )
+        + b"--b--\r\n"
+    )
+
+
+async def test_post_max_client_size_counts_multipart_headers(
+    aiohttp_client: AiohttpClient,
+) -> None:
+    async def handler(request: web.Request) -> NoReturn:
+        await request.post()
+        assert False
+
+    app = web.Application(client_max_size=1)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    body = _multipart_file_parts(55)
+    assert len(body) > 1
+    async with client.post(
+        "/", data=body, headers={CONTENT_TYPE: "multipart/form-data; boundary=b"}
+    ) as resp:
+        assert resp.status == 413
+
+
+@pytest.mark.parametrize(
+    "max_size",
+    (_FILE_SPOOL_MAX_SIZE, 2 * _FILE_SPOOL_MAX_SIZE),
+    ids=("spooled", "rolled-over"),
+)
+async def test_post_max_client_size_within_single_part(
+    aiohttp_client: AiohttpClient, max_size: int
+) -> None:
+    async def handler(request: web.Request) -> NoReturn:
+        await request.post()
+        assert False
+
+    app = web.Application(client_max_size=max_size)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    # A sole oversized part is never followed by a boundary, so only the
+    # per-chunk check can reject it, and it must do so before buffering. The
+    # larger limit lets the part reach the disk first, so the spool is then
+    # closed off the event loop too.
+    data = FormData()
+    with io.BytesIO(b"x" * (3 * _FILE_SPOOL_MAX_SIZE)) as file_handle:
+        data.add_field("file", file_handle, filename="x.bin")
+        async with client.post("/", data=data) as resp:
+            assert resp.status == 413
+
+
+@pytest.mark.parametrize("filename", (b"", b'; filename="x"'), ids=("field", "file"))
+async def test_post_max_client_size_counts_undecoded_bytes(
+    aiohttp_client: AiohttpClient, filename: bytes
+) -> None:
+    async def handler(request: web.Request) -> NoReturn:
+        await request.post()
+        assert False
+
+    limit = 64 * 1024
+    app = web.Application(client_max_size=limit)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    # base64 decodes to exactly the limit but arrives 4/3 larger. The limit is
+    # on the request body, so both kinds of part must reject it alike.
+    encoded = base64.b64encode(b"A" * limit)
+    assert len(encoded) > limit
+    body = (
+        b'--b\r\nContent-Disposition: form-data; name="f"' + filename + b"\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n" + encoded + b"\r\n--b--\r\n"
+    )
+    async with client.post(
+        "/", data=body, headers={CONTENT_TYPE: "multipart/form-data; boundary=b"}
+    ) as resp:
+        assert resp.status == 413
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd to identify fds"
+)
+@pytest.mark.parametrize(
+    ("parts", "part_body", "expected_fds"),
+    (
+        (55, b"payload", 0),
+        (1, b"x" * (_FILE_SPOOL_MAX_SIZE + 1), 1),
+    ),
+    ids=("many-small-parts", "one-oversized-part"),
+)
+async def test_post_file_fields_descriptor_cost(
+    aiohttp_client: AiohttpClient, parts: int, part_body: bytes, expected_fds: int
+) -> None:
+    """Only a part past the spool size may cost a descriptor."""
+
+    def deleted_file_fds() -> set[tuple[str, str]]:
+        """(fd, symlink target) pairs for open fds backed by deleted files."""
+        fds = set()
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue  # closed between listdir and readlink
+            if target.endswith("(deleted)"):
+                fds.add((name, target))
+        return fds
+
+    async def handler(request: web.Request) -> web.Response:
+        before = await asyncio.to_thread(deleted_file_fds)
+        data = await request.post()
+        after = await asyncio.to_thread(deleted_file_fds)
+        assert len(data) == parts
+        return web.Response(text=str(len(after - before)))
+
+    app = web.Application(client_max_size=8 * 1024**2)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    with io.BytesIO(_multipart_file_parts(parts, part_body)) as body:
+        async with client.post(
+            "/",
+            data=body,
+            headers={CONTENT_TYPE: "multipart/form-data; boundary=b"},
+        ) as resp:
+            assert resp.status == 200
+            assert await resp.text() == str(expected_fds)
+
+
+@pytest.mark.parametrize(
+    "size",
+    (
+        0,
+        1,
+        _FILE_SPOOL_MAX_SIZE - 1,
+        _FILE_SPOOL_MAX_SIZE,
+        _FILE_SPOOL_MAX_SIZE + 1,
+    ),
+)
+async def test_post_file_field_spool_rollover(
+    aiohttp_client: AiohttpClient, size: int
+) -> None:
+    """A part is byte-identical either side of the spool/temp-file boundary."""
+    payload = (b"0123456789abcdef" * (size // 16 + 1))[:size]
+
+    async def handler(request: web.Request) -> web.Response:
+        field = (await request.post())["file"]
+        assert isinstance(field, aiohttp.web_request.FileField)
+        assert isinstance(field.file, io.IOBase)
+        assert field.file.readable()
+        assert field.file.writable()
+        assert field.file.seekable()
+        content = await asyncio.to_thread(field.file.read)
+        assert len(content) == size
+        assert content == payload
+        return web.Response()
+
+    app = web.Application(client_max_size=8 * 1024**2)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    data = FormData()
+    with io.BytesIO(payload) as file_handle:
+        data.add_field("file", file_handle, filename="x.bin")
+        async with client.post("/", data=data) as resp:
+            assert resp.status == 200
+
+
+async def test_response_with_bodypart(aiohttp_client: AiohttpClient) -> None:
+    async def handler(request: web.Request) -> web.Response:
         reader = await request.multipart()
         part = await reader.next()
         return web.Response(body=part)
